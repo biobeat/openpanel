@@ -119,7 +119,7 @@ export function createLogger({
   const useHyperDX = exporter === 'otlp' && !!hyperdxApiKey;
   const usePretty = !(useHyperDX || isBun || config.isProduction);
 
-  return pino({
+  const options: pino.LoggerOptions = {
     name: service,
     level,
     enabled: !silent,
@@ -141,6 +141,21 @@ export function createLogger({
             },
           }
         : undefined,
+  };
+
+  if (options.transport) {
+    return pino(options);
+  }
+  // Without a transport pino writes to stdout itself. Under Bun that goes
+  // through `process.stdout.write`, which `interceptProcessOutput` replaces
+  // (and, in stdout mode, never passes through), so every line after startup
+  // was swallowed. Writing through the captured original keeps pino's own
+  // lines out of the interceptor, which is then left with exactly what it is
+  // for: output that bypasses our loggers.
+  return pino(options, {
+    write: (line: string) => {
+      rawStdoutWrite(line);
+    },
   });
 }
 

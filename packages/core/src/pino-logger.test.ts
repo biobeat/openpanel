@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { isAbsolute } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import {
   hyperdxTransport,
   redactLogLine,
@@ -65,5 +65,46 @@ describe('hyperdxTransport', () => {
     const { target } = hyperdxTransport('info', 'test-service');
     expect(isAbsolute(target)).toBe(true);
     expect(existsSync(target)).toBe(true);
+  });
+});
+
+describe('interceptProcessOutput', () => {
+  // Interception replaces process.stdout.write, so it is only observable from
+  // outside the process. In production (stdout exporter, Bun) every pino line
+  // written after interception used to vanish.
+  it('keeps pino lines, and wraps foreign stdout lines, in stdout mode', () => {
+    const loggerModule = join(import.meta.dir, 'pino-logger.ts');
+    const configModule = join(import.meta.dir, '../test/config-fixture.ts');
+    const script = `
+      const { createLogger, interceptProcessOutput } = await import(${JSON.stringify(loggerModule)});
+      const { testCoreConfig } = await import(${JSON.stringify(configModule)});
+      const base = testCoreConfig();
+      const config = { ...base, isProduction: true, logging: { ...base.logging,
+        level: 'info', silent: false, exporter: 'stdout',
+        hyperdxApiKey: undefined, interceptProcessOutput: true } };
+      const logger = createLogger({ name: 'intercept-test', config });
+      interceptProcessOutput(config, logger);
+      logger.info({ audit: { userId: 'u1' } }, 'after-intercept');
+      process.stdout.write('foreign line\\n');
+    `;
+    const result = Bun.spawnSync([process.execPath, '-e', script], {
+      env: { ...process.env, NODE_ENV: 'production' },
+    });
+    const lines = result.stdout
+      .toString()
+      .split('\n')
+      .filter((line) => line.startsWith('{'))
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+    expect(result.exitCode).toBe(0);
+    expect(lines).toContainEqual(
+      expect.objectContaining({
+        msg: 'after-intercept',
+        audit: { userId: 'u1' },
+      })
+    );
+    expect(lines).toContainEqual(
+      expect.objectContaining({ msg: 'foreign line', source: 'stdout' })
+    );
   });
 });
