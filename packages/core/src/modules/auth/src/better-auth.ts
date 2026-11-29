@@ -21,6 +21,7 @@ import type { Logger } from '../../../logger';
 import type { ISetCookie } from '../../../shared/cookie';
 import { connectUserToOrganization } from '../../organization/organization.service';
 import { INVITE_HEADER, PASSWORD_RESET_REQUIRED } from '../auth.constants';
+import { auditPlugin } from './audit-plugin';
 import { cookieOptions } from './constants';
 import { isOAuthClientConfigured } from './oauth';
 import { hashPassword, verifyPasswordHash } from './password';
@@ -363,6 +364,8 @@ function buildAuth(deps: AuthDeps, secret: string) {
       // After `twoFactor`, so a sign-in still waiting for its second factor
       // has no session yet and keeps the invite for later.
       invitePlugin(deps),
+      // Last, so it records what the caller finally got.
+      auditPlugin({ logger, ipHeader: TRUSTED_IP_HEADER }),
     ],
   });
 }

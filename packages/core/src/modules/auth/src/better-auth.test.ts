@@ -4,7 +4,9 @@
 
 import { afterAll, beforeAll, expect, mock, test } from 'bun:test';
 import { testCoreConfig } from '../../../../test/config-fixture';
+import { capturingLogger } from '../../../../test/rpc-fixtures';
 import { testServiceDeps } from '../../../../test/service-deps';
+import type { Logger } from '../../../logger';
 import type { ServiceDeps } from '../../../services';
 import { INVITE_HEADER, PASSWORD_RESET_REQUIRED } from '../auth.constants';
 
@@ -38,11 +40,14 @@ const CLERK_BCRYPT_HASH =
 let deps: ServiceDeps;
 let ipCounter = 0;
 
-function authWith(auth: Partial<ServiceDeps['config']['auth']> = {}) {
+function authWith(
+  auth: Partial<ServiceDeps['config']['auth']> = {},
+  logger: Logger = deps.logger
+) {
   const config = testCoreConfig({ dashboardUrl: DASHBOARD_URL });
   const instance = createAuth({
     db: deps.db,
-    logger: deps.logger,
+    logger,
     redis: deps.redis,
     config: {
       ...config,
@@ -597,4 +602,83 @@ test('GitHub asks only for the scope users already granted', async () => {
   const params = new URL(url).searchParams;
   expect(params.get('scope')).toBe('user:email');
   expect(params.get('redirect_uri')).toBe(github.redirectUri);
+});
+
+function auditEntries(logger: ReturnType<typeof capturingLogger>) {
+  return logger.lines
+    .filter((line) => line.message === 'audit')
+    .map((line) => (line.payload as { audit: Record<string, unknown> }).audit);
+}
+
+test('a successful sign-in writes an audit line naming the user and ip', async () => {
+  // Its own user: an earlier test resets the shared user's password.
+  const email = `${PREFIX}-audit@openpanel.test`;
+  await call(authWith(), '/sign-up/email', {
+    email,
+    password: PASSWORD,
+    name: 'Audit',
+  });
+  const { id: userId } = await deps.db.user.findUniqueOrThrow({
+    where: { email },
+  });
+  const logger = capturingLogger();
+  const response = await call(
+    authWith({}, logger),
+    '/sign-in/email',
+    { email, password: PASSWORD },
+    { 'user-agent': 'audit-test' }
+  );
+
+  expect(response.status).toBe(200);
+  const [entry, ...rest] = auditEntries(logger);
+  expect(rest).toHaveLength(0);
+  expect(entry).toMatchObject({
+    action: 'auth.sign_in',
+    outcome: 'success',
+    userId,
+    email,
+    ip: `10.0.0.${ipCounter}`,
+    userAgent: 'audit-test',
+    target: '/sign-in/email',
+  });
+  expect(typeof entry?.sessionId).toBe('string');
+  expect(JSON.stringify(entry)).not.toContain(PASSWORD);
+});
+
+test('a wrong password is audited as denied with the attempted email', async () => {
+  const logger = capturingLogger();
+  const response = await call(authWith({}, logger), '/sign-in/email', {
+    email: EXISTING_EMAIL,
+    password: 'wrong password!',
+  });
+
+  expect(response.status).toBe(401);
+  expect(auditEntries(logger)).toEqual([
+    expect.objectContaining({
+      action: 'auth.sign_in',
+      outcome: 'denied',
+      userId: null,
+      email: EXISTING_EMAIL,
+      sessionId: null,
+      errorCode: 'INVALID_EMAIL_OR_PASSWORD',
+    }),
+  ]);
+});
+
+test('a password sign-in waiting for its second factor is audited as such, with no session', async () => {
+  const logger = capturingLogger();
+  const response = await call(authWith({}, logger), '/sign-in/email', {
+    email: TWO_FACTOR_EMAIL,
+    password: PASSWORD,
+  });
+
+  expect(await response.json()).toMatchObject({ twoFactorRedirect: true });
+  expect(auditEntries(logger)).toEqual([
+    expect.objectContaining({
+      action: 'auth.sign_in.second_factor_required',
+      outcome: 'success',
+      email: TWO_FACTOR_EMAIL,
+      sessionId: null,
+    }),
+  ]);
 });

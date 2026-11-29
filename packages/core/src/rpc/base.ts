@@ -6,6 +6,11 @@ import type { IpHeaderConfig } from '../config';
 import type { HttpCtx, Session } from '../context';
 import type { Logger } from '../logger';
 import { runWithAlsSession } from '../shared/als-session';
+import {
+  type AuditOutcome,
+  pickAuditResource,
+  writeAuditLog,
+} from '../shared/audit-log';
 import { type CookieOptions, serializeCookie } from '../shared/cookie';
 import { classifyDriverError } from '../shared/driver-errors';
 import { BadRequestError } from '../shared/errors';
@@ -117,8 +122,63 @@ const mapCallerErrors = t.middleware(async ({ next }) => {
   throw new TRPCError({ code: failure.trpc, message: failure.message });
 });
 
+const DENIED_CODES = new Set(['UNAUTHORIZED', 'FORBIDDEN']);
+
+function auditOutcome(code: string): AuditOutcome {
+  return DENIED_CODES.has(code) ? 'denied' : 'failure';
+}
+
+/**
+ * One audit line per call by a signed-in user or through a share link (see
+ * `shared/audit-log.ts`). Outermost, so it records the code the caller got,
+ * after every access check and error mapping below it. Anonymous calls with no
+ * share are skipped: they read nothing but public config.
+ */
+const auditCall = t.middleware(
+  async ({ ctx, next, path, type, getRawInput }) => {
+    const rawInput = await getRawInput().catch(() => undefined);
+    const resource = pickAuditResource(rawInput);
+    const userId = ctx.session?.userId ?? null;
+    if (!(userId || resource?.shareId)) {
+      return next();
+    }
+
+    const startedAt = performance.now();
+    const write = (outcome: AuditOutcome, errorCode?: string) =>
+      writeAuditLog(ctx.logger, {
+        action: `trpc.${type}`,
+        outcome,
+        userId,
+        email: ctx.session?.user?.email ?? null,
+        sessionId: ctx.session?.session?.id ?? null,
+        ip: ctx.ip || null,
+        userAgent: ctx.headers?.get('user-agent') ?? null,
+        target: path,
+        resource,
+        errorCode,
+        durationMs: Math.round(performance.now() - startedAt),
+      });
+
+    try {
+      const result = await next();
+      if (result.ok) {
+        write('success');
+      } else {
+        write(auditOutcome(result.error.code), result.error.code);
+      }
+      return result;
+    } catch (error) {
+      const code =
+        error instanceof TRPCError ? error.code : 'INTERNAL_SERVER_ERROR';
+      write(auditOutcome(code), code);
+      throw error;
+    }
+  }
+);
+
 /** The bare procedure. It authenticates NOTHING; prefer the builders below. */
 export const procedure = t.procedure
+  .use(auditCall)
   .use(stopWhenCancelled)
   .use(mapCallerErrors);
 

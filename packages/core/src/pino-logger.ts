@@ -2,6 +2,7 @@ import { createRequire } from 'node:module';
 import * as HyperDX from '@hyperdx/node-opentelemetry';
 import pino, { type Logger as PinoLogger } from 'pino';
 import type { CoreConfig } from './config';
+import { AUDIT_LOG_KEY } from './shared/audit-log';
 import {
   isSensitiveKey,
   REDACTED,
@@ -55,6 +56,24 @@ export function redactSensitive(value: unknown, depth = 0): unknown {
   return result;
 }
 
+/**
+ * Redacts a log line, except its top-level `audit` object: the access audit
+ * trail must name the user and their ip, and its entries are built only from
+ * fixed fields and ids (`shared/audit-log.ts`), never from request input.
+ */
+export function redactLogLine(
+  obj: Record<string, unknown>
+): Record<string, unknown> {
+  if (!Object.hasOwn(obj, AUDIT_LOG_KEY)) {
+    return redactSensitive(obj) as Record<string, unknown>;
+  }
+  const { [AUDIT_LOG_KEY]: audit, ...rest } = obj;
+  return {
+    ...(redactSensitive(rest) as Record<string, unknown>),
+    [AUDIT_LOG_KEY]: audit,
+  };
+}
+
 // Shared by logs and traces so both signals land under one service name.
 export function getServiceName(config: CoreConfig, name: string): string {
   const { serviceNamePrefix, serviceNameEnvironment } = config.logging;
@@ -105,9 +124,7 @@ export function createLogger({
     level,
     enabled: !silent,
     formatters: {
-      log: (obj) => {
-        return redactSensitive(obj) as Record<string, unknown>;
-      },
+      log: (obj) => redactLogLine(obj),
     },
     // Keep trace_id/span_id on every line even in stdout mode so trace↔log
     // correlation survives when a collector does the shipping.

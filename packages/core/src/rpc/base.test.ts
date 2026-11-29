@@ -372,7 +372,16 @@ test('a limiter rejection stops the procedure and surfaces as 429', async () => 
 
   expect(ran).toBe(false);
   expect(response.status).toBe(429);
-  expect(logger.lines[0]?.message).toBe('trpc rate limited');
+  // The handler logs it after the procedure's own audit line.
+  expect(logger.lines.map((line) => line.message)).toContain(
+    'trpc rate limited'
+  );
+  expect(auditLines(logger.lines)).toEqual([
+    expect.objectContaining({
+      outcome: 'failure',
+      errorCode: 'TOO_MANY_REQUESTS',
+    }),
+  ]);
 });
 
 test('a BadRequestError from below the transport answers BAD_REQUEST with its message', async () => {
@@ -390,4 +399,107 @@ test('a BadRequestError from below the transport answers BAD_REQUEST with its me
     code: 'BAD_REQUEST',
     message: 'Pick a shorter range.',
   });
+});
+
+function auditLines(lines: { message: unknown; payload: unknown }[]) {
+  return lines
+    .filter((line) => line.message === 'audit')
+    .map((line) => (line.payload as { audit: Record<string, unknown> }).audit);
+}
+
+test('a signed-in call writes one audit line: who, what, from where, outcome', async () => {
+  const { ctx, logger } = stubHttpCtx({
+    ip: '203.0.113.7',
+    headers: new Headers({ 'user-agent': 'Mozilla/5.0' }),
+  });
+  const router = createTRPCRouter({
+    series: procedure
+      .input(z.object({ projectId: z.string(), password: z.string() }))
+      .query(() => 1),
+  });
+  const caller = router.createCaller(
+    await makeTrpcContext(ctx, new Headers(), { cookieOptions: COOKIE_OPTIONS })
+  );
+
+  await caller.series({ projectId: 'proj_1', password: 'hunter2' });
+
+  const [audit, ...rest] = auditLines(logger.lines);
+  expect(rest).toHaveLength(0);
+  expect(audit).toMatchObject({
+    action: 'trpc.query',
+    outcome: 'success',
+    userId: 'user_1',
+    email: 'carl@openpanel.dev',
+    sessionId: 'sess_1',
+    ip: '203.0.113.7',
+    userAgent: 'Mozilla/5.0',
+    target: 'series',
+    resource: { projectId: 'proj_1' },
+  });
+  expect(JSON.stringify(audit)).not.toContain('hunter2');
+});
+
+test('a denied call is audited as denied with its code', async () => {
+  const { ctx, logger } = stubHttpCtx();
+  const router = createTRPCRouter({
+    remove: procedure.mutation(() => {
+      throw new TRPCError({ code: 'FORBIDDEN', message: 'no' });
+    }),
+  });
+  const caller = router.createCaller(
+    await makeTrpcContext(ctx, new Headers(), { cookieOptions: COOKIE_OPTIONS })
+  );
+
+  await expect(caller.remove()).rejects.toMatchObject({ code: 'FORBIDDEN' });
+
+  expect(auditLines(logger.lines)).toEqual([
+    expect.objectContaining({
+      action: 'trpc.mutation',
+      outcome: 'denied',
+      errorCode: 'FORBIDDEN',
+    }),
+  ]);
+});
+
+test('a failure mapped below the audit is recorded with the code the caller got', async () => {
+  const { ctx, logger } = stubHttpCtx();
+  const router = createTRPCRouter({
+    series: procedure.query(() => {
+      throw new BadRequestError('Pick a shorter range.');
+    }),
+  });
+  const caller = router.createCaller(
+    await makeTrpcContext(ctx, new Headers(), { cookieOptions: COOKIE_OPTIONS })
+  );
+
+  await expect(caller.series()).rejects.toMatchObject({ code: 'BAD_REQUEST' });
+
+  expect(auditLines(logger.lines)).toEqual([
+    expect.objectContaining({ outcome: 'failure', errorCode: 'BAD_REQUEST' }),
+  ]);
+});
+
+test('an anonymous call is audited only when it goes through a share link', async () => {
+  const { ctx, logger } = stubHttpCtx({}, null);
+  const router = createTRPCRouter({
+    providers: procedure.query(() => 1),
+    chart: procedure
+      .input(z.object({ projectId: z.string(), shareId: z.string() }))
+      .query(() => 1),
+  });
+  const caller = router.createCaller(
+    await makeTrpcContext(ctx, new Headers(), { cookieOptions: COOKIE_OPTIONS })
+  );
+
+  await caller.providers();
+  await caller.chart({ projectId: 'proj_1', shareId: 'share_1' });
+
+  expect(auditLines(logger.lines)).toEqual([
+    expect.objectContaining({
+      target: 'chart',
+      userId: null,
+      email: null,
+      resource: { projectId: 'proj_1', shareId: 'share_1' },
+    }),
+  ]);
 });

@@ -325,7 +325,11 @@ test('a call past the deadline is answered with an explained TIMEOUT, sent as 50
   expect(body.error.json.data.httpStatus).toBe(408);
   expect(body.error.json.message).toContain('took longer than 0.02 seconds');
   expect(mounted.cancellation.signal.aborted).toBe(true);
-  expect(mounted.logger.lines[0]?.level).toBe('error');
+  // The handler's own line; the procedure's audit line comes first.
+  expect(handlerLines(mounted.logger.lines)[0]?.level).toBe('error');
+  expect(auditOf(mounted.logger.lines)).toMatchObject({
+    outcome: 'failure',
+  });
 });
 
 test('a client disconnect stops the call and is logged as abandoned', async () => {
@@ -338,8 +342,13 @@ test('a client disconnect stops the call and is logged as abandoned', async () =
   expect(response.status).toBe(499);
   const body = (await response.json()) as ErrorBody;
   expect(body.error.json.data.code).toBe('CLIENT_CLOSED_REQUEST');
-  expect(mounted.logger.lines[0]?.level).toBe('warn');
-  expect(mounted.logger.lines[0]?.message).toBe('trpc request abandoned');
+  expect(handlerLines(mounted.logger.lines)[0]?.level).toBe('warn');
+  expect(auditOf(mounted.logger.lines)).toMatchObject({
+    outcome: 'failure',
+  });
+  expect(handlerLines(mounted.logger.lines)[0]?.message).toBe(
+    'trpc request abandoned'
+  );
 });
 
 test('a call that finishes in time disarms the deadline', async () => {
@@ -363,3 +372,13 @@ test('a call that finishes in time disarms the deadline', async () => {
   expect(response.status).toBe(200);
   expect(cancellation.signal.aborted).toBe(false);
 });
+
+function handlerLines<T extends { message: unknown }>(lines: T[]): T[] {
+  return lines.filter((line) => line.message !== 'audit');
+}
+
+function auditOf(lines: { message: unknown; payload: unknown }[]) {
+  const line = lines.find((entry) => entry.message === 'audit');
+  return (line?.payload as { audit?: Record<string, unknown> } | undefined)
+    ?.audit;
+}

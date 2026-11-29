@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'bun:test';
 import { existsSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { hyperdxTransport, redactSensitive } from './pino-logger';
+import {
+  hyperdxTransport,
+  redactLogLine,
+  redactSensitive,
+} from './pino-logger';
 
 describe('redactSensitive', () => {
   it('filters the query of a string url value', () => {
@@ -32,6 +36,24 @@ describe('redactSensitive', () => {
     expect(redactSensitive({ authorization: 'Bearer abc', page: 2 })).toEqual({
       authorization: '[REDACTED]',
       page: 2,
+    });
+  });
+});
+
+describe('redactLogLine', () => {
+  it('redacts an ordinary line as before', () => {
+    expect(redactLogLine({ email: 'a@b.co', ip: '1.2.3.4', page: 2 })).toEqual({
+      email: '[REDACTED]',
+      ip: '[REDACTED]',
+      page: 2,
+    });
+  });
+
+  it('keeps the audit object whole, and still redacts its siblings', () => {
+    const audit = { userId: 'u1', email: 'a@b.co', ip: '1.2.3.4' };
+    expect(redactLogLine({ audit, email: 'other@b.co' })).toEqual({
+      audit,
+      email: '[REDACTED]',
     });
   });
 });
