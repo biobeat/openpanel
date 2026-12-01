@@ -22,7 +22,7 @@ export const zCreateProject = z.object({
   types: z.array(zProjectType).optional().default([]),
 });
 
-export const AI_ASSISTANT_CONTEXT_MAX_LENGTH = 10_000;
+export const AI_ASSISTANT_CONTEXT_MAX_LENGTH = 50_000;
 export const zAiAssistantContext = z
   .string()
   .max(AI_ASSISTANT_CONTEXT_MAX_LENGTH)
